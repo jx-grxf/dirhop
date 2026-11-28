@@ -1,8 +1,9 @@
 //! `dirhop index show`: what the folder index holds, where the folders are, and a key to rebuild it.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,6 +58,10 @@ struct View {
 
 pub fn run() -> u8 {
     let cfg = Config::load();
+    if !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        print!("{}", plain(&cfg));
+        return 0;
+    }
     tui::set_theme(&cfg.theme);
     tui::install_panic_hook();
     let result = tui::enter().and_then(|mut term| event_loop(&mut term, &cfg));
@@ -155,6 +160,42 @@ fn stats(cfg: &Config, idx: Index) -> Stats {
         areas,
         roots,
     }
+}
+
+/// The same facts as the screen, as text for pipes, scripts and sessions without a terminal.
+fn plain(cfg: &Config) -> String {
+    let Some(s) = index::read(cfg).map(|i| stats(cfg, i)) else {
+        return "No index yet. Run `dirhop index now` to build it.\n".into();
+    };
+    let mut out = String::new();
+    let took = s.took.map(|t| format!(", scan took {} ms", t.as_millis())).unwrap_or_default();
+    let _ = writeln!(out, "Folders    {} ({} in priority folders)", thousands(s.folders), thousands(s.in_priority));
+    let _ = writeln!(out, "Git repos  {}", thousands(s.repos));
+    let _ = writeln!(out, "Updated    {}{took}", ago(s.age.as_secs()));
+    let _ = writeln!(out, "Pinned     {}", thousands(pins::load().len()));
+    let _ = writeln!(out, "Visited    {} folders in history", thousands(history::scores().len()));
+    let _ = writeln!(out, "File       {} ({})", paths::contract(&index::file()), size(s.bytes));
+    if !s.current {
+        let _ = writeln!(out, "\nBuilt with different search settings. `dirhop index now` rebuilds it.");
+    }
+
+    let _ = writeln!(out, "\nRoots");
+    for (root, kind, n) in &s.roots {
+        let kind = match kind {
+            RootKind::Priority => "priority",
+            RootKind::Search => "search",
+            RootKind::Cloud => "cloud",
+        };
+        let count = if paths::expand(root).is_dir() { thousands(*n) } else { "missing".into() };
+        let _ = writeln!(out, "  {:<36} {kind:<9} {count:>7}", root_label(root));
+    }
+
+    let _ = writeln!(out, "\nWhere the folders are");
+    let label_w = s.areas.iter().map(|(a, _)| a.chars().count()).max().unwrap_or(0);
+    for (name, n) in &s.areas {
+        let _ = writeln!(out, "  {name:<label_w$}  {:>7}", thousands(*n));
+    }
+    out
 }
 
 fn draw(f: &mut Frame, v: &View) {
